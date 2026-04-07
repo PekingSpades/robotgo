@@ -32,6 +32,124 @@ static int SendTo(uintptr pid, CGEventRef event) {
 	return 0;
 }
 
+static CGEventSourceRef CreateKeyboardEventSource(void) {
+	return CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+}
+
+static CGEventFlags modifierFlagForKeyCode(MMKeyCode code) {
+	if (code == K_META || code == K_LMETA || code == K_RMETA) {
+		return kCGEventFlagMaskCommand;
+	}
+	if (code == K_ALT || code == K_LALT || code == K_RALT) {
+		return kCGEventFlagMaskAlternate;
+	}
+	if (code == K_CONTROL || code == K_LCONTROL || code == K_RCONTROL) {
+		return kCGEventFlagMaskControl;
+	}
+	if (code == K_SHIFT || code == K_LSHIFT || code == K_RSHIFT) {
+		return kCGEventFlagMaskShift;
+	}
+	if (code == K_CAPSLOCK) {
+		return kCGEventFlagMaskAlphaShift;
+	}
+	return 0;
+}
+
+static int postKeyboardEvent(MMKeyCode code, bool down, CGEventFlags flags, uintptr pid) {
+	CGEventSourceRef source = CreateKeyboardEventSource();
+	CGEventRef keyEvent = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, down);
+	CGEventFlags modifierFlag = modifierFlagForKeyCode(code);
+	CGEventType eventType = down ? kCGEventKeyDown : kCGEventKeyUp;
+
+	if (keyEvent == NULL) {
+		CFRelease(source);
+		return -1;
+	}
+
+	if (modifierFlag != 0) {
+		eventType = kCGEventFlagsChanged;
+		if (flags == 0 && down) {
+			flags = modifierFlag;
+		}
+	}
+
+	CGEventSetType(keyEvent, eventType);
+	CGEventSetFlags(keyEvent, flags);
+	SendTo(pid, keyEvent);
+	CFRelease(source);
+	return 0;
+}
+
+static int pressModifierFlags(CGEventFlags flags, uintptr pid) {
+	CGEventFlags active = 0;
+
+	if (flags & kCGEventFlagMaskCommand) {
+		active |= kCGEventFlagMaskCommand;
+		if (postKeyboardEvent(K_META, true, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+	if (flags & kCGEventFlagMaskAlternate) {
+		active |= kCGEventFlagMaskAlternate;
+		if (postKeyboardEvent(K_ALT, true, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+	if (flags & kCGEventFlagMaskControl) {
+		active |= kCGEventFlagMaskControl;
+		if (postKeyboardEvent(K_CONTROL, true, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+	if (flags & kCGEventFlagMaskShift) {
+		active |= kCGEventFlagMaskShift;
+		if (postKeyboardEvent(K_SHIFT, true, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+
+	return 0;
+}
+
+static int releaseModifierFlags(CGEventFlags flags, uintptr pid) {
+	CGEventFlags active = flags;
+
+	if (flags & kCGEventFlagMaskShift) {
+		active &= ~kCGEventFlagMaskShift;
+		if (postKeyboardEvent(K_SHIFT, false, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+	if (flags & kCGEventFlagMaskControl) {
+		active &= ~kCGEventFlagMaskControl;
+		if (postKeyboardEvent(K_CONTROL, false, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+	if (flags & kCGEventFlagMaskAlternate) {
+		active &= ~kCGEventFlagMaskAlternate;
+		if (postKeyboardEvent(K_ALT, false, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+	if (flags & kCGEventFlagMaskCommand) {
+		active &= ~kCGEventFlagMaskCommand;
+		if (postKeyboardEvent(K_META, false, active, pid) != 0) {
+			return -1;
+		}
+		microsleep(1.0);
+	}
+
+	return 0;
+}
+
 static io_connect_t _getAuxiliaryKeyDriver(void) {
 	static mach_port_t sEventDrvrRef = 0;
 	mach_port_t masterPort, service, iter;
@@ -87,35 +205,25 @@ int keyTap(MMKeyCode code, MMKeyFlags flags) {
 		return 0;
 	}
 
-	/* macOS: CGEventFlags makes it atomic - modifiers are set on the event itself */
-	CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+	CGEventFlags eventFlags = (CGEventFlags)flags;
 
-	/* Press */
-	CGEventRef keyDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, true);
-	if (keyDown == NULL) {
-		CFRelease(source);
+	if (pressModifierFlags(eventFlags, 0) != 0) {
 		return -1;
 	}
-	if (flags != 0) {
-		CGEventSetFlags(keyDown, (CGEventFlags)flags);
-	}
-	CGEventPost(kCGHIDEventTap, keyDown);
-	CFRelease(keyDown);
 
-	/* Release */
-	CGEventRef keyUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, false);
-	if (keyUp == NULL) {
-		CFRelease(source);
+	if (postKeyboardEvent(code, true, eventFlags, 0) != 0) {
+		releaseModifierFlags(eventFlags, 0);
 		return -1;
 	}
-	if (flags != 0) {
-		CGEventSetFlags(keyUp, (CGEventFlags)flags);
-	}
-	CGEventPost(kCGHIDEventTap, keyUp);
-	CFRelease(keyUp);
 
-	CFRelease(source);
-	return 0;
+	microsleep(5.0);
+
+	if (postKeyboardEvent(code, false, eventFlags, 0) != 0) {
+		releaseModifierFlags(eventFlags, 0);
+		return -1;
+	}
+
+	return releaseModifierFlags(eventFlags, 0);
 }
 
 /*
@@ -131,24 +239,19 @@ int keyToggle(MMKeyCode code, const bool down, MMKeyFlags flags) {
 		return postMediaKeyEvent(code, down);
 	}
 
-	/* macOS: CGEventFlags makes it atomic */
-	CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-	CGEventRef keyEvent = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, down);
+	CGEventFlags eventFlags = (CGEventFlags)flags;
+	if (down) {
+		if (pressModifierFlags(eventFlags, 0) != 0) {
+			return -1;
+		}
+		return postKeyboardEvent(code, true, eventFlags, 0);
+	}
 
-	if (keyEvent == NULL) {
-		CFRelease(source);
+	if (postKeyboardEvent(code, false, eventFlags, 0) != 0) {
 		return -1;
 	}
 
-	CGEventSetType(keyEvent, down ? kCGEventKeyDown : kCGEventKeyUp);
-	if (flags != 0) {
-		CGEventSetFlags(keyEvent, (CGEventFlags)flags);
-	}
-
-	CGEventPost(kCGHIDEventTap, keyEvent);
-	CFRelease(keyEvent);
-	CFRelease(source);
-	return 0;
+	return releaseModifierFlags(eventFlags, 0);
 }
 
 /*
@@ -156,55 +259,43 @@ int keyToggle(MMKeyCode code, const bool down, MMKeyFlags flags) {
  */
 int keyTapPid(MMKeyCode code, MMKeyFlags flags, uintptr pid) {
 	/* macOS: supports PID natively */
-	CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-
-	CGEventRef keyDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, true);
-	if (keyDown == NULL) {
-		CFRelease(source);
+	CGEventFlags eventFlags = (CGEventFlags)flags;
+	if (pressModifierFlags(eventFlags, pid) != 0) {
 		return -1;
 	}
-	if (flags != 0) {
-		CGEventSetFlags(keyDown, (CGEventFlags)flags);
-	}
-	CGEventPostToPid(pid, keyDown);
-	CFRelease(keyDown);
 
-	CGEventRef keyUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, false);
-	if (keyUp == NULL) {
-		CFRelease(source);
+	if (postKeyboardEvent(code, true, eventFlags, pid) != 0) {
+		releaseModifierFlags(eventFlags, pid);
 		return -1;
 	}
-	if (flags != 0) {
-		CGEventSetFlags(keyUp, (CGEventFlags)flags);
-	}
-	CGEventPostToPid(pid, keyUp);
-	CFRelease(keyUp);
 
-	CFRelease(source);
-	return 0;
+	microsleep(5.0);
+
+	if (postKeyboardEvent(code, false, eventFlags, pid) != 0) {
+		releaseModifierFlags(eventFlags, pid);
+		return -1;
+	}
+
+	return releaseModifierFlags(eventFlags, pid);
 }
 
 /*
  * keyTogglePid - Key toggle to a specific process
  */
 int keyTogglePid(MMKeyCode code, const bool down, MMKeyFlags flags, uintptr pid) {
-	CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-	CGEventRef keyEvent = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, down);
+	CGEventFlags eventFlags = (CGEventFlags)flags;
+	if (down) {
+		if (pressModifierFlags(eventFlags, pid) != 0) {
+			return -1;
+		}
+		return postKeyboardEvent(code, true, eventFlags, pid);
+	}
 
-	if (keyEvent == NULL) {
-		CFRelease(source);
+	if (postKeyboardEvent(code, false, eventFlags, pid) != 0) {
 		return -1;
 	}
 
-	CGEventSetType(keyEvent, down ? kCGEventKeyDown : kCGEventKeyUp);
-	if (flags != 0) {
-		CGEventSetFlags(keyEvent, (CGEventFlags)flags);
-	}
-
-	CGEventPostToPid(pid, keyEvent);
-	CFRelease(keyEvent);
-	CFRelease(source);
-	return 0;
+	return releaseModifierFlags(eventFlags, pid);
 }
 
 /*
@@ -225,7 +316,7 @@ void toggleKey(char c, const bool down, MMKeyFlags flags, uintptr pid) {
 }
 
 void toggleUnicode(UniChar ch, const bool down, uintptr pid) {
-	CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+	CGEventSourceRef source = CreateKeyboardEventSource();
 	CGEventRef keyEvent = CGEventCreateKeyboardEvent(source, 0, down);
 	if (keyEvent == NULL) {
 		fputs("Could not create keyboard event.\n", stderr);
